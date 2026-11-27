@@ -1,5 +1,34 @@
 const {test}=require('node:test');
 
+for(const scenario of ['sale','invoice','empty','mismatch','multiple','rate','manual','cancelled'])test('Bling tracking sync: '+scenario,async()=>{
+ const {db,env}=fixture(),original=global.fetch;
+ const {syncBlingTracking}=require('../functions/_lib/bling-tracking.ts');
+ const {stockSchema}=require('../functions/_lib/bling-stock.ts');await stockSchema(env);
+ db.exec("CREATE TABLE bling_tokens(id INTEGER PRIMARY KEY,access_token TEXT,refresh_token TEXT,expires_at TEXT);INSERT INTO bling_tokens VALUES(1,'test','test','2099-01-01')");
+ order(db,1);db.exec("UPDATE orders SET status='paid',shipping_method='correios' WHERE id=1;INSERT INTO bling_order_exports(order_id,status,bling_order_id) VALUES(1,'sent',999)");
+ if(scenario==='manual')db.exec("UPDATE orders SET tracking_code='AB123456789BR' WHERE id=1");
+ if(scenario==='cancelled')db.exec("UPDATE orders SET status='cancelled' WHERE id=1");
+ let calls=0;
+ const volumes=[{codigoRastreamento:' oy917645490br '}];
+ global.fetch=async(url,opts)=>{
+  calls++;assert.equal(opts.method,'GET');
+  if(scenario==='rate')return Response.json({error:{period:'second'}},{status:429,headers:{'Retry-After':'3600'}});
+  if(url.includes('/nfe/'))return Response.json({data:{id:123,numeroPedidoLoja:'ELG-1',transporte:{volumes}}});
+  return Response.json({data:{id:999,numeroLoja:scenario==='mismatch'?'ELG-OTHER':'ELG-1',notaFiscal:scenario==='invoice'?{id:123}:undefined,transporte:{volumes:scenario==='empty'||scenario==='invoice'?[]:scenario==='multiple'?[...volumes,{codigoRastreamento:'AB123456789BR'}]:volumes}}});
+ };
+ try{
+  const result=await syncBlingTracking(env);
+  const saved=db.prepare('SELECT tracking_code,status FROM orders WHERE id=1').get();
+  assert.equal(saved.tracking_code,['sale','invoice'].includes(scenario)?'OY917645490BR':scenario==='manual'?'AB123456789BR':null);
+  assert.equal(saved.status,scenario==='cancelled'?'cancelled':'paid');
+  assert.equal(calls,scenario==='manual'||scenario==='cancelled'?0:scenario==='invoice'?2:1);
+  if(scenario==='mismatch')assert.equal(result.error,'ORDER_MISMATCH');
+  if(scenario==='multiple')assert.equal(result.error,'MULTIPLE_PACKAGES');
+  if(scenario==='rate'){assert.equal(result.error,'BLING_RATE_LIMIT');assert.ok(Date.parse(db.prepare('SELECT tracking_next_check_at FROM bling_order_exports').get().tracking_next_check_at)>Date.now()+3500000);}
+  const count=calls;await syncBlingTracking(env);assert.equal(calls,count);
+ }finally{global.fetch=original;db.close();}
+});
+
 test('Bling retry queues 429 with cooldown and reconciles an existing sale without POST',async()=>{
  const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts'),{exportPaidOrderToBling,retryPendingBlingOrders}=require('../functions/_lib/bling-orders.ts');await stockSchema(env);db.exec("CREATE TABLE bling_tokens(id INTEGER PRIMARY KEY,access_token TEXT,refresh_token TEXT,expires_at TEXT); INSERT INTO bling_tokens VALUES(1,'test','test','2099-01-01'); INSERT INTO bling_stock_links(variant_id,bling_id,deposit_id) VALUES(1,777,1)");order(db,1);await finalizeOrder(env,1);let calls=0;
  global.fetch=async()=>{calls++;return Response.json({error:{period:'second'}},{status:429,headers:{'Retry-After':'120'}})};
@@ -259,6 +288,7 @@ function fixture(){
  db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0042_catalog_banner_images.sql'),'utf8'));
  db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0043_storefront_controls.sql'),'utf8'));
  db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0044_bling_export_retries.sql'),'utf8'));
+ db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0045_bling_tracking_sync.sql'),'utf8'));
  db.exec(`INSERT INTO customers(id,name,email,phone,password_hash,password_salt,account_claimed) VALUES(1,'Original','owner@example.test','51999990000','unchanged','unchanged',0);
  INSERT INTO loyalty_accounts(customer_id) VALUES(1);
  INSERT INTO products(id,name,slug,sku,price_cents) VALUES(1,'Piece','piece','piece',10000);

@@ -4,6 +4,7 @@ import { runStockSync } from "../../_lib/bling-stock";
 import { verifyStockTick } from "../../_lib/stock-signature";
 import { cleanupStalePendingOrders, reconcileExpiredCheckout } from '../../_lib/mercado-pago';
 import { retryPendingBlingOrders } from '../../_lib/bling-orders';
+import { syncBlingTracking } from '../../_lib/bling-tracking';
 
 export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
   if (request.method !== "POST") return apiError("Método não permitido.", 405);
@@ -17,10 +18,14 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     const started=Date.now();
     let orders={processed:0};
     try { orders=await retryPendingBlingOrders(env); } catch { console.error('Bling order retry deferred'); }
+    let tracking: Awaited<ReturnType<typeof syncBlingTracking>>={processed:0,updated:0};
+    if(Date.now()-started<25000){
+      try { tracking=await syncBlingTracking(env); } catch { console.error('Bling tracking sync deferred'); }
+    }
     try { await reconcileExpiredCheckout(env); } catch { console.error('Checkout reconciliation deferred'); }
     try { await cleanupStalePendingOrders(env); } catch { console.error('Pending order cleanup deferred'); }
-    if(Date.now()-started>45000)return json({ok:true,orders,stock_deferred:true});
-    return json({ ok: true, orders, ...await runStockSync(env,45000) });
+    if(Date.now()-started>45000)return json({ok:true,orders,tracking,stock_deferred:true});
+    return json({ ok: true, orders, tracking, ...await runStockSync(env,45000) });
   } catch {
     return apiError("Sincronização indisponível. Consulte o painel administrativo.", 503);
   }
