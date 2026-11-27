@@ -500,10 +500,37 @@ reviewForm?.addEventListener("submit", async (event) => {
 
 loadSiteReviews().catch(() => {});
 
-document.querySelector(".tracking-form")?.addEventListener("submit", (event) => {
-  event.preventDefault();
-  event.currentTarget.querySelector(".tracking-feedback").textContent = "Código recebido. O acompanhamento real será ativado com a integração do back-end.";
-});
+const trackingForm = document.querySelector('.tracking-form');
+if (trackingForm) {
+  const input = trackingForm.querySelector('#tracking-code');
+  const feedback = trackingForm.querySelector('.tracking-feedback');
+  input.value = new URLSearchParams(window.location.search).get('codigo')?.slice(0, 30) || '';
+  trackingForm.addEventListener('submit', (event) => {
+    event.preventDefault();
+    const code = input.value.replace(/\s/g, '').toUpperCase();
+    input.value = code;
+    feedback.replaceChildren();
+    if (!/^[A-Z]{2}\d{9}[A-Z]{2}$/.test(code)) {
+      feedback.textContent = 'Informe o código dos Correios com 2 letras, 9 números e 2 letras. Ex.: AB123456789BR.';
+      return;
+    }
+    const link = document.createElement('a');
+    link.href = 'https://rastreamento.correios.com.br/app/';
+    link.target = '_blank';
+    link.rel = 'noopener noreferrer';
+    link.className = 'button';
+    link.textContent = 'Consultar nos Correios →';
+    const copy = document.createElement('button');
+    copy.type = 'button';
+    copy.className = 'outline-button';
+    copy.textContent = 'Copiar código';
+    copy.addEventListener('click', async () => {
+      try { await navigator.clipboard.writeText(code); copy.textContent = 'Código copiado'; }
+      catch { input.focus(); input.select(); copy.textContent = 'Selecione e copie o código acima'; }
+    });
+    feedback.append(document.createTextNode('Código: ' + code + '. Copie e cole na consulta oficial dos Correios. '), copy, link);
+  });
+}
 
 
 document.addEventListener('click', async (event) => {
