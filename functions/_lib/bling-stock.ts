@@ -1,6 +1,7 @@
 import type { Env } from "./types";
 import { blingAccessToken } from "./bling";
 import { inventoryNumber, stockDecision } from "./stock-decision";
+import { waitForBlingSlot,blingCooldown,BlingThrottleError } from './bling-rate-limit';
 
 type Link = { variant_id: number; bling_id: number; deposit_id: number; baseline: number | null;
   pending_target: number | null; status: string; stock: number; name: string; error: string | null };
@@ -16,6 +17,7 @@ class BlingRequestError extends Error {
 
 export async function stockSchema(env: Pick<Env, "DB">): Promise<void> {
   await env.DB.batch([
+    env.DB.prepare('CREATE TABLE IF NOT EXISTS bling_api_rate_limit(id INTEGER PRIMARY KEY CHECK(id=1),next_at INTEGER NOT NULL DEFAULT 0,cooldown_until INTEGER NOT NULL DEFAULT 0)'),
     env.DB.prepare(`CREATE TABLE IF NOT EXISTS bling_stock_control (
       id INTEGER PRIMARY KEY CHECK(id=1), enabled INTEGER NOT NULL DEFAULT 0,
       secret TEXT NOT NULL, lease TEXT, lease_until INTEGER NOT NULL DEFAULT 0,
@@ -37,7 +39,8 @@ export async function stockSchema(env: Pick<Env, "DB">): Promise<void> {
     .bind(crypto.randomUUID() + crypto.randomUUID()).run();
 }
 
-async function bling<T>(token: string, path: string, body?: unknown): Promise<T> {
+async function bling<T>(env:Env,token: string, path: string, body?: unknown): Promise<T> {
+  await waitForBlingSlot(env);
   const response = await fetch(`https://api.bling.com.br/Api/v3${path}`, {
     redirect: 'manual',
     method: body === undefined ? "GET" : "POST",
@@ -45,6 +48,10 @@ async function bling<T>(token: string, path: string, body?: unknown): Promise<T>
     body: body === undefined ? undefined : JSON.stringify(body), signal: AbortSignal.timeout(12000),
   });
   if (!response.ok) {
+    if(response.status===429){
+      const result=await response.json<{error?:{period?:string}}>().catch(()=>({error:undefined}));
+      throw new BlingThrottleError(await blingCooldown(env,response,result.error?.period));
+    }
     await response.body?.cancel();
     const operation = path === "/produtos" && body !== undefined ? "cadastrar produtos" : path === "/estoques" && body !== undefined ? "movimentar estoque" : "consultar este recurso";
     throw new BlingRequestError(response.status === 401 ? "Reconecte o Bling nas configurações." :
@@ -62,13 +69,13 @@ export async function stockCatalog(env: Env) {
   // Paginate, but fail closed if this installation grows beyond the bounded UI.
   const products: RemoteProduct[] = [];
   for (let page = 1; page <= 10; page++) {
-    const batch = await bling<RemoteProduct[]>(token, `/produtos?limite=100&pagina=${page}`);
+    const batch = await bling<RemoteProduct[]>(env, token, `/produtos?limite=100&pagina=${page}`);
     products.push(...batch);
     if (batch.length < 100) break;
     if (page === 10) throw new Error("Catálogo grande demais para esta tela. Refine a integração antes de vincular.");
     await new Promise(resolve => setTimeout(resolve, 400));
   }
-  const deposits = await bling<Deposit[]>(token, "/depositos?limite=100&pagina=1");
+  const deposits = await bling<Deposit[]>(env, token, "/depositos?limite=100&pagina=1");
   const variants = await env.DB.prepare(`SELECT v.id,v.product_id,p.name,v.name AS variant_name,v.sku,v.stock,
     p.sku AS product_sku FROM product_variants v JOIN products p ON p.id=v.product_id WHERE v.active=1 AND p.active=1`).all();
   return { products, deposits, variants: variants.results };
@@ -94,8 +101,8 @@ async function release(env: Env, lease: string) {
   await env.DB.prepare("UPDATE bling_stock_control SET lease=NULL,lease_until=0 WHERE id=1 AND lease=?").bind(lease).run();
 }
 
-async function balance(token: string, productId: number, depositId: number) {
-  const rows = await bling<Balance[]>(token, `/estoques/saldos/${depositId}?idsProdutos%5B%5D=${productId}`);
+async function balance(env:Env,token: string, productId: number, depositId: number) {
+  const rows = await bling<Balance[]>(env, token, `/estoques/saldos/${depositId}?idsProdutos%5B%5D=${productId}`);
   const row = rows.find(item => item.produto.id === productId);
   if (!row) throw new Error("Produto sem saldo retornado pelo depósito selecionado.");
   const physical = inventoryNumber(row.saldoFisicoTotal);
@@ -169,12 +176,12 @@ export async function exportStockProduct(env: Env, variantId: number, depositId:
       await new Promise(resolve => setTimeout(resolve, 400));
       let created: { id: number };
       try {
-        created = await bling<{ id: number }>(token, "/produtos", { nome: detail.name, codigo: sku,
+        created = await bling<{ id: number }>(env, token, "/produtos", { nome: detail.name, codigo: sku,
           preco: detail.price_cents / 100, tipo: "P", situacao: "A", formato: "S", unidade: "UN",
           descricaoCurta: detail.description || "" });
       } catch(error) {
         // An explicit rejection is safe to retry after correction; timeouts/5xx are not.
-        if (error instanceof BlingRequestError && error.rejected) {
+        if ((error instanceof BlingRequestError && error.rejected)||error instanceof BlingThrottleError) {
           await env.DB.prepare("DELETE FROM bling_stock_exports WHERE variant_id=? AND bling_id IS NULL").bind(variantId).run();
         }
         throw error;
@@ -217,7 +224,7 @@ async function syncLink(env: Env, token: string, link: Link) {
     await env.DB.prepare("UPDATE bling_stock_links SET updated_at=CURRENT_TIMESTAMP WHERE variant_id=?").bind(link.variant_id).run();
     return;
   }
-  const remote = await balance(token, link.bling_id, link.deposit_id);
+  const remote = await balance(env,token, link.bling_id, link.deposit_id);
   if (link.pending_target !== null) {
     // A timed-out POST may have succeeded. Never automatically repeat it.
     if (remote.available === link.pending_target) {
@@ -254,12 +261,12 @@ async function syncLink(env: Env, token: string, link: Link) {
     .bind(link.stock, link.variant_id).run();
   await new Promise(resolve => setTimeout(resolve, 400));
   try {
-    await bling(token, "/estoques", { produto: { id: link.bling_id }, deposito: { id: link.deposit_id },
+    await bling(env, token, "/estoques", { produto: { id: link.bling_id }, deposito: { id: link.deposit_id },
       operacao: decision === "initialize" ? "B" : link.stock > remote.available ? "E" : "S",
       quantidade: decision === "initialize" ? link.stock + remote.reserved : Math.abs(link.stock - remote.available),
       observacoes: `Elegance site - vínculo ${link.variant_id}` });
   } catch(error) {
-    if (error instanceof BlingRequestError && error.rejected) {
+    if ((error instanceof BlingRequestError && error.rejected)||error instanceof BlingThrottleError) {
       await env.DB.prepare("UPDATE bling_stock_links SET pending_target=NULL WHERE variant_id=?").bind(link.variant_id).run();
     }
     throw error;
@@ -267,7 +274,7 @@ async function syncLink(env: Env, token: string, link: Link) {
   // Do not trust the POST alone: read the resulting stock next cycle.
 }
 
-export async function runStockSync(env: Env) {
+export async function runStockSync(env: Env, budgetMs=90000) {
   await stockSchema(env);
   const control = await env.DB.prepare("SELECT enabled FROM bling_stock_control WHERE id=1").first<{ enabled: number }>();
   if (!control?.enabled) return { skipped: true };
@@ -278,7 +285,7 @@ export async function runStockSync(env: Env) {
     const rows = await env.DB.prepare(`SELECT l.*,v.stock,p.name FROM bling_stock_links l
       JOIN product_variants v ON v.id=l.variant_id JOIN products p ON p.id=v.product_id
       ORDER BY l.updated_at,l.variant_id LIMIT 20`).all<Link>();
-    const deadline = Date.now() + 90000;
+    const deadline = Date.now() + budgetMs;
     let processed = 0;
     for (const link of rows.results) {
       if (Date.now() > deadline) break;
@@ -308,7 +315,7 @@ export async function resolveStock(env: Env, variantId: number, source: "site" |
       .bind(variantId).first<Link>();
     if (!link) throw new Error("Vínculo não encontrado.");
     const token = await blingAccessToken(env);
-    const remote = await balance(token, link.bling_id, link.deposit_id);
+    const remote = await balance(env,token, link.bling_id, link.deposit_id);
     // Explicit operator decision only; an unconfirmed outgoing write isn't retried automatically.
     if (source === "bling") {
       if (!await applyIncoming(env, link, remote.available, "resolved_bling")) throw new Error("O site mudou durante a conferência. Atualize e tente novamente.");

@@ -11,6 +11,17 @@ const {signStockTick,verifyStockTick} = require('../functions/_lib/stock-signatu
 const {stockSchema,runStockSync,ensureOrderProductLinks} = require('../functions/_lib/bling-stock.ts');
 const scheduler = require('../workers/stock-scheduler/index.ts').default;
 
+test('shared API reservations space concurrent stock and order calls',async()=>{
+ const {db,env}=fixture(),{waitForBlingSlot}=require('../functions/_lib/bling-rate-limit.ts');await stockSchema(env);const stamps=[];
+ try{await Promise.all(Array.from({length:4},async()=>{await waitForBlingSlot(env);stamps.push(Date.now());}));stamps.sort((a,b)=>a-b);for(let i=1;i<stamps.length;i++)assert.ok(stamps[i]-stamps[i-1]>=430);}finally{db.close();}
+});
+
+test('stock 429 clears rejected movement and respects shared cooldown',async()=>{
+ const {db,env}=fixture(),original=global.fetch;await stockSchema(env);db.exec("INSERT INTO bling_stock_links(variant_id,bling_id,deposit_id,baseline,status) VALUES(1,99,7,6,'synced');UPDATE bling_stock_control SET enabled=1");let calls=0;
+ global.fetch=async(_url,opts={})=>{calls++;return opts.method==='POST'?Response.json({error:{period:'second'}},{status:429}):Response.json({data:[{produto:{id:99},saldoFisicoTotal:6,saldoVirtualTotal:6}]});};
+ try{await runStockSync(env);assert.equal(db.prepare('SELECT pending_target FROM bling_stock_links').get().pending_target,null);assert.ok(db.prepare('SELECT cooldown_until FROM bling_api_rate_limit').get().cooldown_until>Date.now());const previous=calls;await runStockSync(env);assert.equal(calls,previous);}finally{global.fetch=original;db.close();}
+});
+
 function fixture() {
   const db = new DatabaseSync(':memory:');
   db.exec(`CREATE TABLE customers(id INTEGER PRIMARY KEY);

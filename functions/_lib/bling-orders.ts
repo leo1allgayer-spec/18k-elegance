@@ -2,6 +2,16 @@ import type { Env } from './types';
 import { blingAccessToken } from './bling';
 import { stockSchema, ensureOrderProductLinks } from './bling-stock';
 import { normalizedCpf } from './cpf';
+import { waitForBlingSlot,blingCooldown,BlingThrottleError } from './bling-rate-limit';
+
+export async function retryPendingBlingOrders(env:Env){
+ const row=await env.DB.prepare(`SELECT e.order_id FROM bling_order_exports e JOIN orders o ON o.id=e.order_id
+  WHERE e.status IN ('error','pending') AND e.next_attempt_at IS NOT NULL AND datetime(e.next_attempt_at)<=CURRENT_TIMESTAMP
+  AND e.attempts<12 AND o.status IN ('paid','preparing','shipped','delivered') ORDER BY e.next_attempt_at,e.order_id LIMIT 1`).first<{order_id:number}>();
+ if(!row)return {processed:0};
+ await exportPaidOrderToBling(env,row.order_id);
+ return {processed:1};
+}
 
 export async function exportPaidOrderToBling(env:Env,orderId:number):Promise<void>{
  await stockSchema(env);
@@ -12,16 +22,21 @@ export async function exportPaidOrderToBling(env:Env,orderId:number):Promise<voi
 }
 async function exportLocked(env:Env,orderId:number){
  await env.DB.prepare("INSERT OR IGNORE INTO bling_order_exports(order_id,status) VALUES(?,'pending')").bind(orderId).run();
- const previous=await env.DB.prepare('SELECT status,error FROM bling_order_exports WHERE order_id=?').bind(orderId).first<{status:string;error:string|null}>();
+ const previous=await env.DB.prepare('SELECT status,error,attempts,next_attempt_at FROM bling_order_exports WHERE order_id=?').bind(orderId).first<{status:string;error:string|null;attempts:number;next_attempt_at:string|null}>();
  if(previous?.status==='sent')return;
+ if(previous?.next_attempt_at&&Date.parse(previous.next_attempt_at)>Date.now())return;
  const order=await env.DB.prepare("SELECT o.*,c.name customer_name,c.email customer_email,c.phone customer_phone,c.cpf customer_profile_cpf FROM orders o JOIN customers c ON c.id=o.customer_id WHERE o.id=? AND o.status IN ('paid','preparing','shipped','delivered')").bind(orderId).first<any>();
  if(!order)return;
- let posting=false;
+ const attempts=(previous?.attempts||0)+1;
+ await env.DB.prepare('UPDATE bling_order_exports SET attempts=?,next_attempt_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE order_id=?').bind(attempts,orderId).run();
+ let posting=false,reconciliationAbsent=false;
  try{
   const token=await blingAccessToken(env);
   const api=async(path:string,payload?:unknown,method=payload?'POST':'GET')=>{
+   await waitForBlingSlot(env);
    const r=await fetch('https://api.bling.com.br/Api/v3'+path,{method,redirect:'manual',signal:AbortSignal.timeout(15000),headers:{Authorization:`Bearer ${token}`,Accept:'application/json','Content-Type':'application/json'},body:payload?JSON.stringify(payload):undefined});
    const b:any=await r.json().catch(()=>({}));
+   if(r.status===429)throw new BlingThrottleError(await blingCooldown(env,r,b.error?.period));
    if(!r.ok)throw new Error(`Bling HTTP ${r.status}: ${b.error?.message||'requisição recusada'} ${(b.error?.fields||[]).map((f:any)=>f.msg).filter(Boolean).join('; ')}`.slice(0,400));
    return b.data;
   };
@@ -30,7 +45,7 @@ async function exportLocked(env:Env,orderId:number){
   const matches=found.filter((r:any)=>r.numeroLoja===order.order_number);
   if(matches.length>1)throw new Error('Pedidos duplicados no Bling; confira manualmente.');
   if(matches.length===1){await sent(env,orderId,matches[0].id);return;}
-  if(previous?.error?.startsWith('Envio incerto'))throw new Error(previous.error);
+  if(previous?.error?.startsWith('Envio incerto')){reconciliationAbsent=true;throw new Error(previous.error);}
   const cpf=normalizedCpf(order.customer_cpf||order.customer_profile_cpf);
   if(!cpf)throw new Error('CPF ausente ou inválido. Solicite ao cliente que complete os dados antes do envio ao Bling.');
   let items=await env.DB.prepare('SELECT i.*,l.bling_id FROM order_items i LEFT JOIN bling_stock_links l ON l.variant_id=i.variant_id WHERE i.order_id=?').bind(orderId).all<any>();
@@ -71,6 +86,18 @@ async function exportLocked(env:Env,orderId:number){
   const created=await api('/pedidos/vendas',payload);
   if(!created?.id)throw new Error('Bling não confirmou o número do pedido');
   await sent(env,orderId,created.id);
- }catch(error){const message=error instanceof Error?error.message:'Falha no envio';await env.DB.prepare("UPDATE bling_order_exports SET status='error',error=?,updated_at=CURRENT_TIMESTAMP WHERE order_id=?").bind((posting&&!/^Bling HTTP 4/.test(message)?'Envio incerto — conferir antes de repetir. ':'')+message,orderId).run();}
+ }catch(error){
+  const message=error instanceof Error?error.message:'Falha no envio';
+  const uncertain=posting&&!/^Bling HTTP 4/.test(message);
+  const temporary=error instanceof BlingThrottleError||/HTTP (?:429|5\d\d)|timeout|timed out|fetch failed|network/i.test(message);
+  // A timed-out sale may already exist. The next run only reconciles it; it
+  // cannot POST again while the uncertain marker is present.
+  const wasUncertain=Boolean(previous?.error?.startsWith('Envio incerto'));
+  const shouldRetry=attempts<12&&!reconciliationAbsent&&(temporary||uncertain);
+  const seconds=Math.max(Math.min(3600,60*2**Math.min(attempts-1,6)),error instanceof BlingThrottleError?error.retryAfterSeconds:0);
+  const next=shouldRetry?new Date(Date.now()+seconds*1000).toISOString():null;
+  const marker=(uncertain||wasUncertain)&&!message.startsWith('Envio incerto')?'Envio incerto — conferir antes de repetir. ':'';
+  await env.DB.prepare("UPDATE bling_order_exports SET status='error',error=?,next_attempt_at=?,updated_at=CURRENT_TIMESTAMP WHERE order_id=?").bind(marker+message,next,orderId).run();
+ }
 }
-async function sent(env:Env,id:number,remoteId:number){await env.DB.prepare("UPDATE bling_order_exports SET status='sent',bling_order_id=?,error=NULL,updated_at=CURRENT_TIMESTAMP WHERE order_id=?").bind(remoteId,id).run();}
+async function sent(env:Env,id:number,remoteId:number){await env.DB.prepare("UPDATE bling_order_exports SET status='sent',bling_order_id=?,error=NULL,next_attempt_at=NULL,updated_at=CURRENT_TIMESTAMP WHERE order_id=?").bind(remoteId,id).run();}

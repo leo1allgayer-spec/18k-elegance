@@ -1,5 +1,27 @@
 const {test}=require('node:test');
 
+test('Bling retry queues 429 with cooldown and reconciles an existing sale without POST',async()=>{
+ const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts'),{exportPaidOrderToBling,retryPendingBlingOrders}=require('../functions/_lib/bling-orders.ts');await stockSchema(env);db.exec("CREATE TABLE bling_tokens(id INTEGER PRIMARY KEY,access_token TEXT,refresh_token TEXT,expires_at TEXT); INSERT INTO bling_tokens VALUES(1,'test','test','2099-01-01'); INSERT INTO bling_stock_links(variant_id,bling_id,deposit_id) VALUES(1,777,1)");order(db,1);await finalizeOrder(env,1);let calls=0;
+ global.fetch=async()=>{calls++;return Response.json({error:{period:'second'}},{status:429,headers:{'Retry-After':'120'}})};
+ try{await exportPaidOrderToBling(env,1);let row=db.prepare('SELECT * FROM bling_order_exports').get();assert.equal(row.status,'error');assert.equal(row.attempts,1);assert.ok(Date.parse(row.next_attempt_at)>Date.now()+115000);assert.ok(db.prepare('SELECT cooldown_until FROM bling_api_rate_limit').get().cooldown_until>Date.now()+115000);await retryPendingBlingOrders(env);await exportPaidOrderToBling(env,1);assert.equal(calls,1);
+  db.exec("UPDATE bling_order_exports SET next_attempt_at='2000-01-01';UPDATE bling_api_rate_limit SET next_at=0,cooldown_until=0");global.fetch=async(_url,opts)=>{assert.equal(opts.method,'GET');return Response.json({data:[{id:999,numeroLoja:'ELG-1'}]});};await retryPendingBlingOrders(env);row=db.prepare('SELECT * FROM bling_order_exports').get();assert.equal(row.status,'sent');assert.equal(row.bling_order_id,999);assert.equal(row.next_attempt_at,null);
+  db.exec("UPDATE bling_order_exports SET status='error',next_attempt_at=NULL");let more=0;global.fetch=async()=>{more++;throw Error('must not retry old errors')};await retryPendingBlingOrders(env);assert.equal(more,0);
+ }finally{global.fetch=original;db.close();}
+});
+
+test('uncertain sale is never created twice and remains uncertain after a failed reconciliation',async()=>{
+ const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts'),{exportPaidOrderToBling,retryPendingBlingOrders}=require('../functions/_lib/bling-orders.ts');await stockSchema(env);db.exec("CREATE TABLE bling_tokens(id INTEGER PRIMARY KEY,access_token TEXT,refresh_token TEXT,expires_at TEXT); INSERT INTO bling_tokens VALUES(1,'test','test','2099-01-01'); INSERT INTO bling_stock_links(variant_id,bling_id,deposit_id) VALUES(1,777,1)");order(db,1);await finalizeOrder(env,1);let posts=0;
+ global.fetch=async(url,opts)=>{if(url.includes('/pedidos/vendas?'))return Response.json({data:[]});if(url.includes('/contatos?'))return Response.json({data:[{id:88,email:'owner@example.test'}]});if(url.includes('/contatos/'))return Response.json({data:{id:88,nome:'Test',tipo:'F',situacao:'A',numeroDocumento:'52998224725'}});posts++;throw Error('timeout');};
+ try{await exportPaidOrderToBling(env,1);let row=db.prepare('SELECT * FROM bling_order_exports').get();assert.equal(posts,1);assert.match(row.error,/^Envio incerto/);assert.ok(row.next_attempt_at);
+  db.exec("UPDATE bling_order_exports SET next_attempt_at='2000-01-01';UPDATE bling_api_rate_limit SET next_at=0,cooldown_until=0");global.fetch=async()=>Response.json({error:{period:'second'}},{status:429});await retryPendingBlingOrders(env);row=db.prepare('SELECT * FROM bling_order_exports').get();assert.match(row.error,/^Envio incerto/);assert.ok(row.next_attempt_at);
+  db.exec("UPDATE bling_order_exports SET next_attempt_at='2000-01-01';UPDATE bling_api_rate_limit SET next_at=0,cooldown_until=0");global.fetch=async(_url,opts)=>{assert.equal(opts.method,'GET');return Response.json({data:[]});};await retryPendingBlingOrders(env);row=db.prepare('SELECT * FROM bling_order_exports').get();assert.match(row.error,/^Envio incerto/);assert.equal(row.next_attempt_at,null);assert.equal(posts,1);
+ }finally{global.fetch=original;db.close();}
+});
+
+test('Bling validation errors do not enter the automatic retry queue',async()=>{
+ const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts'),{exportPaidOrderToBling}=require('../functions/_lib/bling-orders.ts');await stockSchema(env);db.exec("CREATE TABLE bling_tokens(id INTEGER PRIMARY KEY,access_token TEXT,refresh_token TEXT,expires_at TEXT); INSERT INTO bling_tokens VALUES(1,'test','test','2099-01-01')");order(db,1);await finalizeOrder(env,1);global.fetch=async()=>Response.json({error:{message:'Dados inválidos'}},{status:400});try{await exportPaidOrderToBling(env,1);assert.equal(db.prepare('SELECT next_attempt_at FROM bling_order_exports').get().next_attempt_at,null);}finally{global.fetch=original;db.close();}
+});
+
 test('storefront controls require admin, validate text and preserve safe defaults',async()=>{
  const {db,env}=fixture(),{onRequest:admin}=require('../functions/api/admin/storefront-controls.ts'),{onRequest:publicControls}=require('../functions/api/storefront-controls.ts');
  const make=(body,cookie='')=>admin({env,request:new Request('https://elegance18k.com/api/admin/storefront-controls',{method:'PUT',headers:{Origin:'https://elegance18k.com','Content-Type':'application/json',Cookie:cookie},body:JSON.stringify(body)})});
@@ -236,6 +258,7 @@ function fixture(){
  db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0041_banner_images.sql'),'utf8'));
  db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0042_catalog_banner_images.sql'),'utf8'));
  db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0043_storefront_controls.sql'),'utf8'));
+ db.exec(fs.readFileSync(require('node:path').join(__dirname,'../migrations/0044_bling_export_retries.sql'),'utf8'));
  db.exec(`INSERT INTO customers(id,name,email,phone,password_hash,password_salt,account_claimed) VALUES(1,'Original','owner@example.test','51999990000','unchanged','unchanged',0);
  INSERT INTO loyalty_accounts(customer_id) VALUES(1);
  INSERT INTO products(id,name,slug,sku,price_cents) VALUES(1,'Piece','piece','piece',10000);
