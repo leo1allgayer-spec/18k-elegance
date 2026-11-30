@@ -1,5 +1,21 @@
 const {test}=require('node:test');
 
+test('paid Correios export sends configured logistics alias and nonzero package weight to Bling without shipment endpoints',async()=>{
+ const {db,env}=fixture(),original=global.fetch;const {stockSchema}=require('../functions/_lib/bling-stock.ts'),{exportPaidOrderToBling}=require('../functions/_lib/bling-orders.ts');await stockSchema(env);
+ db.exec("CREATE TABLE bling_tokens(id INTEGER PRIMARY KEY,access_token TEXT,refresh_token TEXT,expires_at TEXT);INSERT INTO bling_tokens VALUES(1,'test','test','2099-01-01');INSERT INTO bling_stock_links(variant_id,bling_id,deposit_id) VALUES(1,777,1)");order(db,1);
+ db.prepare("UPDATE orders SET status='paid',shipping_method='correios',shipping_address_json=? WHERE id=1").run(JSON.stringify({service_code:'03298',shipping_package:{weight:300},street:'Test street',number:'1',postal_code:'01001000',city:'São Paulo',state:'SP'}));
+ let payload;
+ global.fetch=async(url,opts)=>{
+  assert.ok(!/remessas|objetos|etiquetas|\/nfe/.test(url));
+  if(url.includes('/pedidos/vendas?'))return Response.json({data:[]});
+  if(url.includes('/contatos?'))return Response.json({data:[{id:88,email:'owner@example.test'}]});
+  if(url.includes('/contatos/'))return Response.json({data:{id:88,nome:'Test',tipo:'F',situacao:'A',numeroDocumento:'52998224725'}});
+  assert.equal(opts.method,'POST');assert.ok(url.endsWith('/pedidos/vendas'));payload=JSON.parse(opts.body);return Response.json({data:{id:999}});
+ };
+ try{await exportPaidOrderToBling(env,1);assert.equal(payload.transporte.volumes[0].servico,'03298');assert.equal(payload.transporte.pesoBruto,0.3);assert.equal(payload.transporte.quantidadeVolumes,1);assert.equal(db.prepare('SELECT status FROM bling_order_exports').get().status,'sent');}
+ finally{global.fetch=original;db.close();}
+});
+
 test('Correios authenticates once per quote without retaining stale credentials; shipping amount decimals are preserved',async()=>{
  const {db,env}=fixture(),original=global.fetch;
  const {calculateCorreiosQuotes,publicCorreiosQuote}=require('../functions/_lib/correios.ts');
