@@ -2,7 +2,7 @@ import type { Env } from "./types";
 import { apiError, json, normalizeEmail, readJson, parseCookies } from "./http";
 import { currentCustomer, hashPassword, sha256 } from "./auth";
 import { uploadOwner, randomToken, orderCookie } from './guest-access';
-import { calculateCorreiosQuotes } from "./correios";
+import { calculateCorreiosQuotes, packageFor } from "./correios";
 import { giftCardBalance, syncGiftPayment } from "./gift-cards";
 import { reservationStatements, releaseCheckout, finalizeOrder } from './checkout-stock';
 import { exportPaidOrderToBling } from './bling-orders';
@@ -243,6 +243,7 @@ export async function createMercadoPagoCheckout(request: Request, env: Env): Pro
       return apiError('Preencha o endereço de entrega completo.');
   }
   let shippingCents = 0;
+  let shippingPackage: Awaited<ReturnType<typeof packageFor>>|undefined;
   if (shippingMethod === "motoboy") {
     const city = (body.shipping?.city || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().trim();
     const rate=await motoboyPrice(env,city);
@@ -254,6 +255,7 @@ export async function createMercadoPagoCheckout(request: Request, env: Env): Pro
       const selected = quotes.find(quote => quote.code === body.shipping?.service_code);
       if (!selected) return apiError("Selecione PAC ou SEDEX novamente.", 400, "INVALID_SHIPPING_QUOTE");
       shippingCents = selected.price_cents;
+      shippingPackage=await packageFor(env,body.items||[]);
     } catch {
       return apiError("Não foi possível confirmar o frete dos Correios.", 502, "SHIPPING_PROVIDER_ERROR");
     }
@@ -289,7 +291,7 @@ export async function createMercadoPagoCheckout(request: Request, env: Env): Pro
   const today=new Intl.DateTimeFormat('en-CA',{timeZone:'America/Sao_Paulo'}).format(new Date());
   if (preferredDate && (!/^\d{4}-\d{2}-\d{2}$/.test(preferredDate)||!Number.isFinite(Date.parse(preferredDate+'T12:00:00Z'))||new Date(preferredDate+'T12:00:00Z').toISOString().slice(0,10)!==preferredDate||preferredDate<today)) return apiError('Revise a data preferida para receber por motoboy.',400,'INVALID_DELIVERY_PREFERENCE');
   if (preferredTime && (!/^([01]\d|2[0-3]):[0-5]\d$/.test(preferredTime)||!preferredDate)) return apiError('Informe uma data e um horário válidos para a preferência de entrega.',400,'INVALID_DELIVERY_PREFERENCE');
-  const address = shippingMethod === "pickup" ? null : JSON.stringify({...body.shipping,preferred_delivery_date:preferredDate||undefined,preferred_delivery_time:preferredTime||undefined});
+  const address = shippingMethod === "pickup" ? null : JSON.stringify({...body.shipping,shipping_package:shippingPackage,service_code:shippingMethod==='correios'?body.shipping?.service_code:undefined,preferred_delivery_date:preferredDate||undefined,preferred_delivery_time:preferredTime||undefined});
   const orderResult = await env.DB.prepare(`INSERT INTO orders(order_number,customer_id,status,subtotal_cents,discount_cents,shipping_cents,total_cents,shipping_method,shipping_address_json,coupon_id,customer_cpf)
     VALUES(?,?,'pending_payment',?,?,?,?,?,?,?,?)`).bind(orderNumber, id, subtotal, discount.cents, shippingCents, total, shippingMethod, address, discount.couponId,cpf).run();
   const orderId = Number(orderResult.meta.last_row_id);

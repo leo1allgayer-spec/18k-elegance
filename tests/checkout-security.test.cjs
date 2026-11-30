@@ -1,5 +1,30 @@
 const {test}=require('node:test');
 
+test('Correios authenticates once per quote without retaining stale credentials; shipping amount decimals are preserved',async()=>{
+ const {db,env}=fixture(),original=global.fetch;
+ const {calculateCorreiosQuotes,publicCorreiosQuote}=require('../functions/_lib/correios.ts');
+ Object.assign(env,{CORREIOS_USER:'test',CORREIOS_ACCESS_CODE:'first',CORREIOS_POSTING_CARD:'test',CORREIOS_CONTRACT:'test',CORREIOS_DR:'64',CORREIOS_ORIGIN_ZIP:'93230250',CORREIOS_PAC_CODE:'03298',CORREIOS_SEDEX_CODE:'03220'});
+ let auth=0,calls=0;const credentials=[];
+ global.fetch=async(url,opts)=>{calls++;if(url.includes('/token/')){auth++;credentials.push(opts.headers.Authorization);return Response.json({token:'test-token',expiraEm:'2099-01-01'});}return Response.json(url.includes('/preco/')?{pcFinal:url.includes('03298')?19.84:'29,50'}:{prazoEntrega:4});};
+ try{const result=await calculateCorreiosQuotes(env,'01001000',[{product_id:1,variant_id:1,quantity:1}]);assert.equal(auth,1);assert.equal(calls,5);assert.equal(result[0].price_cents,1984);assert.equal(result[1].price_cents,2950);
+ env.CORREIOS_ACCESS_CODE='second';await calculateCorreiosQuotes(env,'01001000',[{product_id:1,variant_id:1,quantity:1}]);assert.equal(auth,2);assert.notEqual(credentials[0],credentials[1]);
+ global.fetch=async()=>Response.json({},{status:401});const failure=await publicCorreiosQuote(req('/api/shipping/correios/quote',{postal_code:'01001000',items:[{product_id:1,variant_id:1,quantity:1}]}),env);assert.equal(failure.status,503);assert.equal((await failure.json()).error.code,'CORREIOS_AUTH');
+ }finally{global.fetch=original;db.close();}
+});
+
+test('checkout snapshots trusted Correios package and Bling receives only the selected logistics alias',async()=>{
+ const {db,env}=fixture(),original=global.fetch;const {blingShipping}=require('../functions/_lib/bling-shipping.ts');
+ Object.assign(env,{CORREIOS_API_TOKEN:'test',CORREIOS_ORIGIN_ZIP:'93230250',CORREIOS_PAC_CODE:'03298',CORREIOS_SEDEX_CODE:'03220'});
+ global.fetch=async(url)=>url.includes('/preco/')?Response.json({pcFinal:'19,84'}):url.includes('/prazo/')?Response.json({prazoEntrega:4}):Response.json({id:'preference',sandbox_init_point:'https://example.test/pay'});
+ try{const body=await checkout().json();body.shipping={method:'correios',service_code:'03298',postal_code:'01001000',street:'Public test street',number:'1',neighborhood:'Test',city:'São Paulo',state:'SP',shipping_package:{weight:1}};
+ const response=await createMercadoPagoCheckout(req('/api/checkout/mercado-pago',body),env);assert.equal(response.status,201,await response.text());
+ const saved=db.prepare('SELECT shipping_address_json FROM orders').get();const address=JSON.parse(saved.shipping_address_json);assert.ok(address.shipping_package.weight>=300);assert.equal(address.service_code,'03298');
+ for(const code of ['03298','03220']){const transport=blingShipping('correios',{...address,service_code:code});assert.equal(transport.volumes[0].servico,code);assert.equal(transport.quantidadeVolumes,1);assert.ok(transport.pesoBruto>0);}
+ for(const method of ['pickup','motoboy'])assert.deepEqual(blingShipping(method,address),{});
+ assert.throws(()=>blingShipping('correios',{...address,service_code:'03140'}));assert.throws(()=>blingShipping('correios',{service_code:'03298'}));
+ }finally{global.fetch=original;db.close();}
+});
+
 for(const scenario of ['sale','invoice','empty','mismatch','multiple','rate','manual','cancelled'])test('Bling tracking sync: '+scenario,async()=>{
  const {db,env}=fixture(),original=global.fetch;
  const {syncBlingTracking}=require('../functions/_lib/bling-tracking.ts');

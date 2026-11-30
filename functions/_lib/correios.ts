@@ -6,15 +6,12 @@ type PackageRow = { weight_grams: number; width_cm: number; height_cm: number; l
 export type ShippingQuote = { code: string; name: string; price_cents: number; delivery_days: number };
 type CorreiosTokenResponse = { token?: string; expiraEm?: string };
 
-let tokenCache: { value: string; expiresAt: number } | null = null;
-
 const digits = (value: string) => value.replace(/\D/g, "");
-const amount = (value: unknown) => Math.round(Number(String(value || "0").replace(".", "").replace(",", ".")) * 100);
+const amount = (value: unknown) => Math.round((typeof value==='number'?value:Number(String(value||'0').includes(',')?String(value).replace(/\./g,'').replace(',','.'):String(value||'0')))*100);
 const hasAutomaticCredentials = (env: Env) => Boolean(env.CORREIOS_USER && env.CORREIOS_ACCESS_CODE && env.CORREIOS_POSTING_CARD && env.CORREIOS_CONTRACT && env.CORREIOS_DR);
 export const correiosConfigured = (env: Env) => Boolean((env.CORREIOS_API_TOKEN || hasAutomaticCredentials(env)) && digits(env.CORREIOS_ORIGIN_ZIP || "").length === 8 && env.CORREIOS_PAC_CODE && env.CORREIOS_SEDEX_CODE);
 
 async function correiosToken(env: Env) {
-  if (tokenCache && tokenCache.expiresAt > Date.now() + 30 * 60 * 1000) return tokenCache.value;
   if (!hasAutomaticCredentials(env)) {
     if (env.CORREIOS_API_TOKEN) return env.CORREIOS_API_TOKEN;
     throw new Error("CORREIOS_NOT_CONFIGURED");
@@ -31,12 +28,10 @@ async function correiosToken(env: Env) {
     console.error(JSON.stringify({ event: "correios_token_error", status: response.status }));
     throw new Error(response.status === 401 ? "CORREIOS_AUTH" : "CORREIOS_PROVIDER");
   }
-  const parsedExpiry = Date.parse(payload.expiraEm || "");
-  tokenCache = { value: payload.token, expiresAt: Number.isFinite(parsedExpiry) ? parsedExpiry : Date.now() + 23 * 60 * 60 * 1000 };
-  return tokenCache.value;
+  return payload.token;
 }
 
-async function packageFor(env: Env, items: CartItem[]) {
+export async function packageFor(env: Env, items: CartItem[]) {
   if (!Array.isArray(items)||items.length>50) throw new Error('INVALID_CART');
   let weight = 0, width = 11, height = 2, length = 16;
   for (const item of items.slice(0, 50)) {
@@ -54,8 +49,7 @@ async function packageFor(env: Env, items: CartItem[]) {
   return { weight: Math.max(300, weight), width: Math.ceil(width), height: Math.ceil(height), length: Math.ceil(length) };
 }
 
-async function correiosGet(env: Env, base: string, service: string, params: URLSearchParams) {
-  const token = await correiosToken(env);
+async function correiosGet(token: string, base: string, service: string, params: URLSearchParams) {
   const response = await fetch(`https://api.correios.com.br/${base}/v1/nacional/${encodeURIComponent(service)}?${params}`, {
     redirect: 'manual', signal: AbortSignal.timeout(15000),
     headers: { Authorization: `Bearer ${token}`, Accept: "application/json" },
@@ -74,14 +68,17 @@ export async function calculateCorreiosQuotes(env: Env, destination: string, ite
   const cepDestino = digits(destination);
   if (cepDestino.length !== 8) throw new Error("INVALID_POSTAL_CODE");
   const box = await packageFor(env, items), origin = digits(env.CORREIOS_ORIGIN_ZIP || "");
+  // One authentication per quote request, shared only by its four read calls.
+  // Do not retain credentials or cross-request promises in a reused isolate.
+  const token=await correiosToken(env);
   const services = [{ code: env.CORREIOS_PAC_CODE!, name: "PAC" }, { code: env.CORREIOS_SEDEX_CODE!, name: "SEDEX" }];
   return Promise.all(services.map(async service => {
     const priceParams = new URLSearchParams({ cepDestino, cepOrigem: origin, psObjeto: String(box.weight), tpObjeto: "2", largura: String(box.width), altura: String(box.height), comprimento: String(box.length) });
     if (env.CORREIOS_CONTRACT) priceParams.set("nuContrato", env.CORREIOS_CONTRACT);
     if (env.CORREIOS_DR) priceParams.set("nuDR", env.CORREIOS_DR);
     const [price, deadline] = await Promise.all([
-      correiosGet(env, "preco", service.code, priceParams),
-      correiosGet(env, "prazo", service.code, new URLSearchParams({ cepOrigem: origin, cepDestino })),
+      correiosGet(token, "preco", service.code, priceParams),
+      correiosGet(token, "prazo", service.code, new URLSearchParams({ cepOrigem: origin, cepDestino })),
     ]);
     const priceCents = amount(price.pcFinal ?? price.pcBase ?? price.preco ?? price.valor);
     const deliveryDays = Number(deadline.prazoEntrega ?? deadline.prazo ?? deadline.diasUteis ?? 0);
@@ -99,6 +96,7 @@ export async function publicCorreiosQuote(request: Request, env: Env): Promise<R
     const code = error instanceof Error ? error.message : "CORREIOS_PROVIDER";
     if (code === "INVALID_POSTAL_CODE") return apiError("Digite um CEP válido.", 400, code);
     if (["INVALID_CART", "EMPTY_CART", "OUT_OF_STOCK"].includes(code)) return apiError("Não foi possível calcular o pacote da sacola.", 400, code);
+    if(code==='CORREIOS_AUTH')return apiError('A autenticação do frete está indisponível. A loja precisa conferir as credenciais dos Correios.',503,code);
     if (code.startsWith("CORREIOS_PRICE_401") || code.startsWith("CORREIOS_PRICE_403")) return apiError("A API de Preços dos Correios não está liberada para este contrato.", 502, code);
     if (code.startsWith("CORREIOS_DEADLINE_401") || code.startsWith("CORREIOS_DEADLINE_403")) return apiError("A API de Prazos dos Correios não está liberada para este contrato.", 502, code);
     if (code.startsWith("CORREIOS_PRICE_")) return apiError(`Os Correios recusaram o cálculo do preço do frete (${code.replace("CORREIOS_PRICE_", "HTTP ")}).`, 502, code);

@@ -3,6 +3,7 @@ import { blingAccessToken } from './bling';
 import { stockSchema, ensureOrderProductLinks } from './bling-stock';
 import { normalizedCpf } from './cpf';
 import { waitForBlingSlot,blingCooldown,BlingThrottleError } from './bling-rate-limit';
+import { blingShipping } from './bling-shipping';
 
 export async function retryPendingBlingOrders(env:Env){
  const row=await env.DB.prepare(`SELECT e.order_id FROM bling_order_exports e JOIN orders o ON o.id=e.order_id
@@ -55,6 +56,7 @@ async function exportLocked(env:Env,orderId:number){
   }
   if(!items.results.length||items.results.some(i=>!i.bling_id))throw new Error('Vincule todos os produtos do pedido ao Bling antes do envio.');
   let address:any={};try{address=JSON.parse(order.shipping_address_json||'{}')||{};}catch{}
+  const shipping=blingShipping(order.shipping_method,address);
   const endereco={endereco:address.street,numero:address.number,complemento:address.complement,bairro:address.neighborhood,cep:String(address.postal_code||'').replace(/\D/g,''),municipio:address.city,uf:address.state};
   const contacts=await api('/contatos?'+new URLSearchParams({pesquisa:order.customer_email,criterio:'1',limite:'100'}));
   if(!Array.isArray(contacts))throw new Error('Consulta de contatos inválida');
@@ -81,7 +83,7 @@ async function exportLocked(env:Env,orderId:number){
   }else{const contact=await api('/contatos',{nome:order.customer_name,tipo:'F',situacao:'A',numeroDocumento:cpf,email:order.customer_email,telefone:order.customer_phone||undefined,endereco:address.street?{geral:endereco}:undefined});contactId=contact?.id;}
   if(!contactId)throw new Error('Contato não confirmado pelo Bling');
   const date=order.created_at.slice(0,10);
-  const payload={numeroLoja:order.order_number,data:date,dataSaida:date,dataPrevista:date,contato:{id:contactId},desconto:{valor:order.discount_cents/100,unidade:'REAL'},transporte:{frete:order.shipping_cents/100,etiqueta:address.street?{nome:order.customer_name,...endereco}:undefined},observacoesInternas:`Pagamento aprovado no site. Entrega: ${order.shipping_method}. ${address.preferred_delivery_date||''} ${address.preferred_delivery_time||''}`.trim(),itens:items.results.map(item=>{let p:any={};try{p=JSON.parse(item.personalization_json||'{}')||{};}catch{}return {produto:{id:item.bling_id},quantidade:item.quantity,valor:item.unit_price_cents/100,descricao:[item.product_name,p.finish&&`Acabamento: ${p.finish}`,p.color&&`Cor: ${p.color}`,p.size&&`Tamanho: ${p.size}`,p.children_model&&`Modelo: ${p.children_model}`,p.engraving_text&&`Gravação: ${p.engraving_text}`].filter(Boolean).join(' — ')};}),parcelas:[]};
+  const payload={numeroLoja:order.order_number,data:date,dataSaida:date,dataPrevista:date,contato:{id:contactId},desconto:{valor:order.discount_cents/100,unidade:'REAL'},transporte:{...shipping,frete:order.shipping_cents/100,etiqueta:address.street?{nome:order.customer_name,...endereco}:undefined},observacoesInternas:`Pagamento aprovado no site. Entrega: ${order.shipping_method}. ${address.preferred_delivery_date||''} ${address.preferred_delivery_time||''}`.trim(),itens:items.results.map(item=>{let p:any={};try{p=JSON.parse(item.personalization_json||'{}')||{};}catch{}return {produto:{id:item.bling_id},quantidade:item.quantity,valor:item.unit_price_cents/100,descricao:[item.product_name,p.finish&&`Acabamento: ${p.finish}`,p.color&&`Cor: ${p.color}`,p.size&&`Tamanho: ${p.size}`,p.children_model&&`Modelo: ${p.children_model}`,p.engraving_text&&`Gravação: ${p.engraving_text}`].filter(Boolean).join(' — ')};}),parcelas:[]};
   posting=true;
   const created=await api('/pedidos/vendas',payload);
   if(!created?.id)throw new Error('Bling não confirmou o número do pedido');
