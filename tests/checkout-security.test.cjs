@@ -1,5 +1,25 @@
 const {test}=require('node:test');
 
+test('private WhatsApp diagnostic requires scheduler signature, is read-only and never returns secrets',async()=>{
+ const {db,env}=fixture(),original=global.fetch;
+ const {stockSchema}=require('../functions/_lib/bling-stock.ts');await stockSchema(env);
+ const {signStockTick}=require('../functions/_lib/stock-signature.ts');
+ const {onRequest:tick}=require('../functions/api/integrations/gift-card-delivery-tick.ts');
+ Object.assign(env,{EVOLUTION_API_URL:'https://provider.example.test',EVOLUTION_API_KEY:'private-key',EVOLUTION_INSTANCE:'shop'});
+ let calls=0;
+ global.fetch=async(url,opts)=>{calls++;assert.equal(url,'https://provider.example.test/instance/connectionState/shop');assert.equal(opts.method,undefined);assert.equal(opts.redirect,'manual');return Response.json({instance:{state:'close'},apikey:'private-key',phone:'private-phone'});};
+ try{
+  const before=db.prepare('SELECT total_changes() AS n').get().n;
+  let r=await tick({env,request:new Request('https://elegance18k.com/api/integrations/gift-card-delivery-tick?diagnostic=whatsapp',{method:'POST'})});assert.equal(r.status,403);assert.equal(calls,0);
+  const time=String(Date.now()),secret=db.prepare('SELECT secret FROM bling_stock_control WHERE id=1').get().secret;
+  r=await tick({env,request:new Request('https://elegance18k.com/api/integrations/gift-card-delivery-tick?diagnostic=whatsapp',{method:'POST',headers:{'X-Stock-Time':time,'X-Stock-Signature':await signStockTick(secret,time)}})});
+  const result=await r.json();assert.equal(r.status,200);assert.equal(result.whatsapp.connected,false);assert.equal(result.whatsapp.state,'close');assert.equal(calls,1);assert.ok(!JSON.stringify(result).includes('private-'));assert.equal(db.prepare('SELECT total_changes() AS n').get().n,before);
+  const {whatsappConnectionStatus}=require('../functions/_lib/whatsapp.ts');
+  global.fetch=async()=>Response.json({instance:{state:'open'}});assert.equal((await whatsappConnectionStatus(env)).connected,true);
+  global.fetch=async()=>Response.json({message:'private-key'},{status:500});const failure=await whatsappConnectionStatus(env);assert.equal(failure.http_status,500);assert.equal(failure.state,'provider_error');assert.ok(!JSON.stringify(failure).includes('private-key'));
+ }finally{global.fetch=original;db.close();}
+});
+
 test('paid Correios export sends configured logistics alias and nonzero package weight to Bling without shipment endpoints',async()=>{
  const {db,env}=fixture(),original=global.fetch;const {stockSchema}=require('../functions/_lib/bling-stock.ts'),{exportPaidOrderToBling}=require('../functions/_lib/bling-orders.ts');await stockSchema(env);
  db.exec("CREATE TABLE bling_tokens(id INTEGER PRIMARY KEY,access_token TEXT,refresh_token TEXT,expires_at TEXT);INSERT INTO bling_tokens VALUES(1,'test','test','2099-01-01');INSERT INTO bling_stock_links(variant_id,bling_id,deposit_id) VALUES(1,777,1)");order(db,1);

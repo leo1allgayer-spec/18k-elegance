@@ -11,6 +11,24 @@ export function whatsappConfigured(env: Env): boolean {
   return Boolean(env.EVOLUTION_API_URL && env.EVOLUTION_API_KEY && env.EVOLUTION_INSTANCE);
 }
 
+/** Read-only provider check. Never return provider bodies, API keys or phone numbers. */
+export async function whatsappConnectionStatus(env: Env) {
+  if (!whatsappConfigured(env)) return { configured: false, connected: false, state: 'not_configured' };
+  const base = env.EVOLUTION_API_URL!.trim().replace(/\/+$/, '');
+  if (!/^https:\/\//i.test(base)) return { configured: true, connected: false, state: 'invalid_url' };
+  try {
+    const response = await fetch(`${base}/instance/connectionState/${encodeURIComponent(env.EVOLUTION_INSTANCE!.trim())}`, {
+      headers: { apikey: env.EVOLUTION_API_KEY!.trim(), Accept: 'application/json' },
+      redirect: 'manual', signal: AbortSignal.timeout(10000),
+    });
+    const payload = response.ok ? await response.json<{ instance?: { state?: string } }>().catch(() => ({} as { instance?: { state?: string } })) : {};
+    const state = ['open', 'close', 'connecting'].includes(payload.instance?.state || '') ? payload.instance!.state! : 'provider_error';
+    return { configured: true, connected: response.ok && state === 'open', state, http_status: response.status, provider_origin: new URL(base).origin };
+  } catch {
+    return { configured: true, connected: false, state: 'unreachable' };
+  }
+}
+
 export async function sendWhatsAppMessage(env: Env, to: string, text: string): Promise<void> {
   if (!env.EVOLUTION_API_URL || !env.EVOLUTION_API_KEY || !env.EVOLUTION_INSTANCE) throw new Error("EVOLUTION_NOT_CONFIGURED");
   const baseUrl = env.EVOLUTION_API_URL.trim().replace(/\/+$/, "");
