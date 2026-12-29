@@ -1,5 +1,15 @@
 const {test}=require('node:test');
 
+test('signed WhatsApp smoke test rejects arbitrary recipients and keeps shop tests private',async()=>{
+ const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts');await stockSchema(env);
+ const {signStockTick}=require('../functions/_lib/stock-signature.ts'),{onRequest:tick}=require('../functions/api/integrations/gift-card-delivery-tick.ts');
+ Object.assign(env,{EVOLUTION_API_URL:'https://provider.example.test',EVOLUTION_API_KEY:'test',EVOLUTION_INSTANCE:'shop'});
+ const sent=[];global.fetch=async(_url,opts)=>{sent.push(JSON.parse(opts.body));return Response.json({});};
+ const secret=db.prepare('SELECT secret FROM bling_stock_control WHERE id=1').get().secret;
+ async function call(phone){const time=String(Date.now());return tick({env,request:new Request('https://elegance18k.com/api/integrations/gift-card-delivery-tick?diagnostic=whatsapp-test&kind=text',{method:'POST',headers:{'Content-Type':'application/json','X-Stock-Time':time,'X-Stock-Signature':await signStockTick(secret,time)},body:JSON.stringify({phone})})});}
+ try{assert.equal((await call('bad')).status,400);assert.equal((await call('51999990000')).status,403);assert.equal(sent.length,0);const r=await call('5551994927676');assert.equal(r.status,200);assert.equal(sent[0].number,'5551994927676');assert.ok(!(await r.text()).includes('5551994927676'));assert.equal((await call('5551994927676')).status,429);assert.equal(sent.length,1);}finally{global.fetch=original;db.close();}
+});
+
 test('WhatsApp maintenance tests only send fixed fictitious content to shop and block repeats',async()=>{
  const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts');await stockSchema(env);
  const {signStockTick}=require('../functions/_lib/stock-signature.ts'),{onRequest:tick}=require('../functions/api/integrations/gift-card-delivery-tick.ts');
