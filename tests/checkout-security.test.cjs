@@ -1,5 +1,20 @@
 const {test}=require('node:test');
 
+test('WhatsApp maintenance tests only send fixed fictitious content to shop and block repeats',async()=>{
+ const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts');await stockSchema(env);
+ const {signStockTick}=require('../functions/_lib/stock-signature.ts'),{onRequest:tick}=require('../functions/api/integrations/gift-card-delivery-tick.ts');
+ require.extensions['.wasm']=(module,file)=>module.exports=new WebAssembly.Module(fs.readFileSync(file));
+ require.extensions['.bin']=(module,file)=>{const b=fs.readFileSync(file);module.exports=b.buffer.slice(b.byteOffset,b.byteOffset+b.byteLength)};
+ Object.assign(env,{EVOLUTION_API_URL:'https://provider.example.test',EVOLUTION_API_KEY:'private-key',EVOLUTION_INSTANCE:'shop'});
+ const sent=[];global.fetch=async(url,opts)=>{if(url.endsWith('/assets/gift-card-whatsapp.png'))return new Response(fs.readFileSync('assets/gift-card-whatsapp.png'));const body=JSON.parse(opts.body);assert.equal(body.number,'5551994927676');assert.match(body.text||body.caption,/TESTE TÉCNICO/);sent.push(body);return Response.json({});};
+ const secret=db.prepare('SELECT secret FROM bling_stock_control WHERE id=1').get().secret;
+ async function call(kind,signed=true){const time=String(Date.now());return tick({env,request:new Request('https://elegance18k.com/api/integrations/gift-card-delivery-tick?diagnostic=whatsapp-test&kind='+kind,{method:'POST',headers:signed?{'X-Stock-Time':time,'X-Stock-Signature':await signStockTick(secret,time)}:{}})});}
+ try{assert.equal((await call('text',false)).status,403);assert.equal(sent.length,0);assert.equal((await call('arbitrary')).status,400);
+  for(const kind of ['text','loyalty','gift']){const r=await call(kind);assert.equal(r.status,200,await r.text());assert.equal((await call(kind)).status,429);}
+  assert.equal(sent.length,3);assert.match(sent[1].media,/loyalty-card-1/);assert.ok(sent[2].media.startsWith('iVBOR'));assert.equal(db.prepare('SELECT COUNT(*) AS n FROM orders').get().n,0);assert.equal(db.prepare('SELECT COUNT(*) AS n FROM gift_cards').get().n,0);
+ }finally{global.fetch=original;db.close();}
+});
+
 test('private WhatsApp diagnostic requires scheduler signature, is read-only and never returns secrets',async()=>{
  const {db,env}=fixture(),original=global.fetch;
  const {stockSchema}=require('../functions/_lib/bling-stock.ts');await stockSchema(env);
@@ -319,7 +334,7 @@ const assert=require('node:assert/strict');
 const fs=require('node:fs');
 const {DatabaseSync}=require('node:sqlite');
 const {transformSync}=require('esbuild');
-require.extensions['.ts']=(module,filename)=>module._compile(transformSync(fs.readFileSync(filename,'utf8'),{loader:'ts',format:'cjs',target:'es2022'}).code,filename);
+require.extensions['.ts']=(module,filename)=>module._compile(transformSync(fs.readFileSync(filename,'utf8'),{loader:'ts',format:'cjs',target:'es2022',supported:{'dynamic-import':false}}).code,filename);
 const {createMercadoPagoCheckout,applyMercadoPagoPayment,reconcileExpiredCheckout,mercadoPagoWebhook}=require('../functions/_lib/mercado-pago.ts');
 const {reservationStatements,releaseCheckout,finalizeOrder}=require('../functions/_lib/checkout-stock.ts');
 const {protectRequest}=require('../functions/_lib/request-security.ts');
