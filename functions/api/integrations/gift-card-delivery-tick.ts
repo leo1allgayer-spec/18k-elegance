@@ -33,7 +33,7 @@ export const onRequest: PagesFunction<Env> = async ({ request, env }) => {
     }
     // One explicitly authorized external recipient, valid for this maintenance
     // window only. Do not turn this into an arbitrary-recipient sending API.
-    if (to !== '5551994927676' && (Date.now() > 1798512903795 || await sha256(to) !== '39c9d52160fafce19ae2f2846e03b7e94398aca19c6bb93348f6c94824fd976c')) return apiError('Destinatário de teste não autorizado ou autorização expirada.', 403);
+    if (to !== '5551994927676' && (Date.now() > 1798512903795 || await sha256(to) !== 'OcnVIWD6/OGa4vKEbgO36UOYrKGca7kzSPbJSCT9l2w=')) return apiError('Destinatário de teste não autorizado ou autorização expirada.', 403);
     // Numbers are passed privately, never embedded in source or response/logs.
     if (!await consumeLimit(env, 'whatsapp-maintenance-test:total', 9, 3600)) return apiError('Limite de testes atingido.', 429);
     const key = to === '5551994927676' ? `whatsapp-maintenance-test:${kind}` : `whatsapp-maintenance-test:${kind}:${to}`;

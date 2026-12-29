@@ -1,6 +1,7 @@
 const {test}=require('node:test');
 
 test('signed WhatsApp smoke test rejects arbitrary recipients and keeps shop tests private',async()=>{
+ const source=fs.readFileSync('functions/api/integrations/gift-card-delivery-tick.ts','utf8');assert.match(source,/await sha256\(to\) !== '[A-Za-z0-9+/]{43}='/);
  const {db,env}=fixture(),original=global.fetch,{stockSchema}=require('../functions/_lib/bling-stock.ts');await stockSchema(env);
  const {signStockTick}=require('../functions/_lib/stock-signature.ts'),{onRequest:tick}=require('../functions/api/integrations/gift-card-delivery-tick.ts');
  Object.assign(env,{EVOLUTION_API_URL:'https://provider.example.test',EVOLUTION_API_KEY:'test',EVOLUTION_INSTANCE:'shop'});
